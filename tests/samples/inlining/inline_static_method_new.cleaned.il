@@ -40,7 +40,7 @@
     IL_0007:  ldc.i4.0
     IL_0008:  ldc.i4.0
     IL_0009:  ldc.i4.0
-    IL_000a:  call       instance void [mscorlib]System.DateTime::.ctor(int32,
+    IL_000a:  newobj     instance void [mscorlib]System.DateTime::.ctor(int32,
                                                                         int32,
                                                                         int32,
                                                                         int32,
