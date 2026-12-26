@@ -339,9 +339,6 @@ namespace de4dot.code {
 		/// </summary>
 		private Dictionary<string, MethodDef> inlineCandidate;
 		public void DeobfuscateBegin() {
-			// Find all inline candidate methods: static methods whose body is exactly
-			// ldarg_0, ldarg_1, ..., ldarg_N, call/callvirt/newobj <target>, ret.
-			// These are proxy wrappers that just forward arguments to another method.
 			inlineCandidate = new();
 			foreach (var m in GetAllMethods().Where(_ => _.HasBody && _.Body.HasInstructions)) {
 				if (m.IsStatic && m.Parameters.Count + 2 == m.Body.Instructions.Count) {
@@ -468,8 +465,14 @@ namespace de4dot.code {
 		}
 
 		IEnumerable<StringDecrypterMethodInfo> GetMethodInfos() {
-			if (!userStringDecrypterMethods)
-				return deob.GetStringDecrypterMethodInfos();
+			if (!userStringDecrypterMethods) {
+				// A deobfuscator that does not provide the richer form is not broken, just older --
+				// wrap its tokens. See IStringDecrypterMethodInfoProvider for why this is a test
+				// rather than a member on IDeobfuscator.
+				if (deob is IStringDecrypterMethodInfoProvider provider)
+					return provider.GetStringDecrypterMethodInfos();
+				return deob.GetStringDecrypterMethods().Select(token => new StringDecrypterMethodInfo(token));
+			}
 
 			var infos = new List<StringDecrypterMethodInfo>();
 
@@ -477,11 +480,10 @@ namespace de4dot.code {
 				var tokenStr = val.Trim();
 				if (Utils.StartsWith(tokenStr, "0x", StringComparison.OrdinalIgnoreCase))
 					tokenStr = tokenStr.Substring(2);
-				if (int.TryParse(tokenStr, NumberStyles.HexNumber, null, out int methodToken)) {
+				if (int.TryParse(tokenStr, NumberStyles.HexNumber, null, out int methodToken))
 					infos.Add(new StringDecrypterMethodInfo(methodToken));
-					continue;
-				}
-				infos.AddRange(FindMethodInfos(val));
+				else
+					infos.AddRange(FindMethodInfos(val));
 			}
 
 			return infos;
@@ -498,6 +500,10 @@ namespace de4dot.code {
 				foreach (var method in type.Methods) {
 					if (!method.IsStatic)
 						continue;
+					// A MethodSig can carry a null RetType when the signature blob was truncated or
+					// nested past dnlib's recursion limit, which is a thing obfuscators emit
+					// deliberately. Reading .ElementType off it turns that into an NRE that aborts
+					// the whole scan, so null-check both the sig and the return type first.
 					var ret = method.MethodSig?.GetRetType();
 					if (ret == null || (ret.ElementType != ElementType.String && ret.ElementType != ElementType.Object))
 						continue;
@@ -572,9 +578,21 @@ namespace de4dot.code {
 		}
 
 		public void DeobfuscateEnd() {
-			// Remove inlined proxy methods from their declaring types — they're dead code now
+			// Remove a candidate only if it is still attached and no remaining body references it
+			// (calls that were not inlined, ldftn for delegates, etc.).
+			var stillReferenced = new HashSet<MethodDef>();
+			foreach (var method in GetAllMethods()) {
+				if (!method.HasBody || !method.Body.HasInstructions)
+					continue;
+				foreach (var instr in method.Body.Instructions) {
+					if (instr.Operand is IMethod im && im.ResolveMethodDef() is MethodDef md)
+						stillReferenced.Add(md);
+				}
+			}
 			foreach (var m in inlineCandidate) {
-				m.Value.DeclaringType?.Remove(m.Value);
+				if (m.Value.DeclaringType is null || stillReferenced.Contains(m.Value))
+					continue;
+				m.Value.DeclaringType.Remove(m.Value);
 			}
 
 			DeobfuscateCleanUp();
@@ -820,29 +838,54 @@ namespace de4dot.code {
 			DotNetUtils.RestoreBody(method, normalizedInstructions, normalizedHandlers);
 			var input = MethodBodySnapshot.Capture(method);
 
-			var selected = new Blocks(method);
-			int numRemovedLocals = RunControlFlowPasses(selected, cflowDeobfuscator);
-			selected.GetCode(out allInstructions, out allExceptionHandlers);
-			DotNetUtils.RestoreBody(method, allInstructions, allExceptionHandlers);
+			var resolved = new Blocks(method);
+			int resolvedRemovedLocals = RunControlFlowPasses(resolved, cflowDeobfuscator);
+			resolved.GetCode(out var resolvedInstructions, out var resolvedHandlers);
+			DotNetUtils.RestoreBody(method, resolvedInstructions, resolvedHandlers);
+
+			var selected = resolved;
+			int numRemovedLocals = resolvedRemovedLocals;
+			allInstructions = resolvedInstructions;
+			allExceptionHandlers = resolvedHandlers;
 
 			if (NeverTerminates(method)) {
+				// A Loops verdict proves this method never exits. It does not say that resolving
+				// dispatch is why. A method that legitimately never returns -- a message pump, a
+				// `while (true) switch (...)` service dispatcher -- traces the same way whatever is
+				// done to it, so rejecting on the resolved form alone would suppress correct
+				// resolution and print a rejection naming a method that was never broken. Build the
+				// unresolved form and only reject when IT terminates and the resolved one does not.
 				input.Restore(method);
-				selected = new Blocks(method);
+				var unresolved = new Blocks(method);
 				cflowDeobfuscator.SuppressDispatchResolution = true;
 				try {
-					numRemovedLocals = RunControlFlowPasses(selected, cflowDeobfuscator);
+					numRemovedLocals = RunControlFlowPasses(unresolved, cflowDeobfuscator);
 				}
 				finally {
 					cflowDeobfuscator.SuppressDispatchResolution = false;
 				}
+				unresolved.GetCode(out allInstructions, out allExceptionHandlers);
+				DotNetUtils.RestoreBody(method, allInstructions, allExceptionHandlers);
 
-				numRejectedDispatchResolutions++;
-				// Normal verbosity, and NAMED, for the same reason the summary below it is: a flat
-				// rejection total can hide one method fixed and another newly broken in the same run,
-				// so the identity is what a before/after comparison has to diff. A name only visible
-				// under -v is a name the acceptance check does not see.
-				Logger.n("Dispatch resolution rejected: {0} -- the resolved machine never exits, kept the unresolved form",
-					Utils.RemoveNewlines(method));
+				if (NeverTerminates(method)) {
+					// Both loop, so this is the method's own shape. Keep the resolved form, which is
+					// the better output, and say nothing.
+					selected = resolved;
+					numRemovedLocals = resolvedRemovedLocals;
+					allInstructions = resolvedInstructions;
+					allExceptionHandlers = resolvedHandlers;
+					DotNetUtils.RestoreBody(method, allInstructions, allExceptionHandlers);
+				}
+				else {
+					selected = unresolved;
+					numRejectedDispatchResolutions++;
+					// Normal verbosity, and NAMED, for the same reason the summary below it is: a flat
+					// rejection total can hide one method fixed and another newly broken in the same
+					// run, so the identity is what a before/after comparison has to diff. A name only
+					// visible under -v is a name the acceptance check does not see.
+					Logger.n("Dispatch resolution rejected: {0} -- the resolved machine never exits, kept the unresolved form",
+						Utils.RemoveNewlines(method));
+				}
 			}
 
 			RunFinalPasses(selected);
@@ -860,7 +903,7 @@ namespace de4dot.code {
 		/// </summary>
 		static bool NeverTerminates(MethodDef method) {
 			try {
-				return StateMachineTracer.Trace(new Blocks(method), method).Verdict == StateMachineVerdict.Loops;
+				return StateMachineTracer.Trace(new Blocks(method), method).Verdict == StateMachineTracerResult.Loops;
 			}
 			catch {
 				return false;	// a diagnostic must never decide the pipeline by throwing
